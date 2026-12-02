@@ -949,7 +949,7 @@ impl Broker {
                     if user.is_empty() {
                         return Err(Error::Invalid(format!("host `{}` has no user, and its credential has none either", x.name)));
                     }
-                    Ok(Hop { name: x.name.clone(), targets, user, cred })
+                    Ok(Hop { name: x.name.clone(), targets, user, cred, legacy: x.legacy_algos })
                 })
                 .collect()
         })?

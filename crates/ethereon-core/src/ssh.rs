@@ -23,6 +23,8 @@ pub struct Hop {
     pub targets: Vec<Target>,
     pub user: String,
     pub cred: Credential,
+    /// Ofrecer tambien los algoritmos con SHA-1 (ver `legacy_prefs`).
+    pub legacy: bool,
 }
 
 /// Una direccion de un salto, con la huella que tiene que mostrar.
@@ -134,15 +136,44 @@ impl Conn {
     }
 }
 
-fn config() -> Arc<client::Config> {
+fn config(legacy: bool) -> Arc<client::Config> {
     Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(900)),
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
         nodelay: true,
-        preferred: russh::Preferred { kex: kex_order().into(), ..russh::Preferred::DEFAULT },
+        preferred: if legacy { legacy_prefs() } else { russh::Preferred { kex: kex_order().into(), ..russh::Preferred::DEFAULT } },
         ..Default::default()
     })
+}
+
+/// Para equipos viejos (los Cisco IE 4010 con IOS 15.2, por ejemplo) que solo hablan
+/// intercambios de claves con SHA-1, hmac-sha1 y AES-CBC. Solo con el interruptor del host
+/// prendido, y siempre al final de cada lista: si el servidor sabe algo mejor, se usa eso.
+fn legacy_prefs() -> russh::Preferred {
+    use russh::{cipher, kex, mac};
+    let p = russh::Preferred::DEFAULT;
+    let mut kexes = kex_order();
+    // Las extensiones (ext-info-c, strict kex) van al final de la lista; los algoritmos
+    // nuevos, antes que ellas. Primero el grupo 14 (2048 bits fijos): con group-exchange el
+    // servidor puede mandar un primo de 8192 y el intercambio tarda segundos. El grupo 1
+    // (1024 bits) sigue afuera, como en OpenSSH.
+    let at = kexes.iter().position(|k| *k == kex::EXTENSION_SUPPORT_AS_CLIENT).unwrap_or(kexes.len());
+    kexes.splice(at..at, [kex::DH_G14_SHA1, kex::DH_GEX_SHA1]);
+    let ciphers = [&p.cipher[..], &[cipher::AES_256_CBC, cipher::AES_192_CBC, cipher::AES_128_CBC]].concat();
+    let macs = [&p.mac[..], &[mac::HMAC_SHA1_ETM, mac::HMAC_SHA1]].concat();
+    russh::Preferred { kex: kexes.into(), cipher: ciphers.into(), mac: macs.into(), ..p }
+}
+
+/// Si el servidor no tiene nada en comun con nosotros y lo que ofrece es de SHA-1 o CBC,
+/// le dice a la persona que prenda el interruptor del host.
+fn legacy_hint(detail: &str, legacy: bool) -> String {
+    let theirs = detail.split_once("theirs:").map(|x| x.1).unwrap_or("");
+    if !legacy && detail.starts_with("No common") && (theirs.contains("sha1") || theirs.contains("-cbc")) {
+        format!("{detail}. The server only offers old SHA-1 or CBC algorithms: turn on \"Allow legacy algorithms\" in the host")
+    } else {
+        detail.to_string()
+    }
 }
 
 /// Los intercambios de claves de russh mas ECDH con curvas NIST (`ecdh-sha2-nistp*`), que
@@ -215,7 +246,7 @@ enum Fail {
 /// maquina que no es (otra red con la misma IP de LAN) no gana, porque su huella no coincide.
 async fn reach(hop: &Hop, prev: Option<&Handle<Client>>, log: &Log) -> Result<Handle<Client>, SshError> {
     let many = hop.targets.len() > 1;
-    let tries = hop.targets.iter().enumerate().map(|(i, t)| Box::pin(async move { (i, attempt(t, prev, many, log).await) })).collect();
+    let tries = hop.targets.iter().enumerate().map(|(i, t)| Box::pin(async move { (i, attempt(t, hop.legacy, prev, many, log).await) })).collect();
     // Sin ninguna huella confirmada no puede ganar nadie: con la primera que llega ya se
     // puede pedir que la confirmen.
     let none_known = hop.targets.iter().all(|t| t.expected.is_none());
@@ -259,16 +290,16 @@ async fn reach(hop: &Hop, prev: Option<&Handle<Client>>, log: &Log) -> Result<Ha
 }
 
 /// Una sola direccion: conexion y huella, sin login.
-async fn attempt(t: &Target, prev: Option<&Handle<Client>>, many: bool, log: &Log) -> Result<Handle<Client>, Fail> {
+async fn attempt(t: &Target, legacy: bool, prev: Option<&Handle<Client>>, many: bool, log: &Log) -> Result<Handle<Client>, Fail> {
     let seen: Seen = Arc::new(Mutex::new(None));
     let tag = if many { format!("{}: ", t.addr()) } else { String::new() };
     let handler = Client { expected: t.expected.clone(), seen: seen.clone(), log: log.clone(), tag: tag.clone() };
     let fut = async {
         match prev {
-            None => client::connect(config(), (t.hostname.as_str(), t.port), handler).await,
+            None => client::connect(config(legacy), (t.hostname.as_str(), t.port), handler).await,
             Some(prev) => {
                 let ch = prev.channel_open_direct_tcpip(t.hostname.clone(), t.port as u32, "127.0.0.1", 0).await?;
-                client::connect_stream(config(), ch.into_stream(), handler).await
+                client::connect_stream(config(legacy), ch.into_stream(), handler).await
             }
         }
     };
@@ -278,7 +309,7 @@ async fn attempt(t: &Target, prev: Option<&Handle<Client>>, many: bool, log: &Lo
         // Si fallo por la huella, se dice cual.
         Ok(Err(e)) => match seen.lock().unwrap().clone() {
             Some((fp, alg)) if t.expected.as_deref() != Some(fp.as_str()) => Fail::Key { fp, alg },
-            _ => Fail::Other(e.to_string()),
+            _ => Fail::Other(legacy_hint(&e.to_string(), legacy)),
         },
     };
     if let (true, Fail::Other(d)) = (many, &fail) {
@@ -525,6 +556,35 @@ mod tests {
         assert!(at(kex::CURVE25519) < at(kex::ECDH_SHA2_NISTP256));
         assert!(at(kex::ECDH_SHA2_NISTP521) < at(kex::DH_GEX_SHA256));
         assert!(!o.contains(&kex::DH_G14_SHA1) && !o.contains(&kex::DH_GEX_SHA1) && !o.contains(&kex::DH_G1_SHA1));
+        let d = &config(false).preferred;
+        assert!(!d.kex.contains(&kex::DH_G14_SHA1) && !d.mac.contains(&russh::mac::HMAC_SHA1) && !d.cipher.contains(&russh::cipher::AES_128_CBC));
+    }
+
+    #[test]
+    fn legacy_adds_sha1_and_cbc_at_the_end() {
+        use russh::{cipher, kex, mac};
+        let p = legacy_prefs();
+        let at = |n| p.kex.iter().position(|k| *k == n).unwrap();
+        // Lo nuevo sigue primero; SHA-1 va despues de todo lo seguro y antes de las extensiones.
+        assert!(at(kex::CURVE25519) < at(kex::DH_G14_SHA1));
+        assert!(at(kex::DH_G14_SHA256) < at(kex::DH_G14_SHA1));
+        assert!(at(kex::DH_G14_SHA1) < at(kex::DH_GEX_SHA1));
+        assert!(at(kex::DH_GEX_SHA1) < at(kex::EXTENSION_SUPPORT_AS_CLIENT));
+        assert!(!p.kex.contains(&kex::DH_G1_SHA1));
+        assert_eq!(p.mac.last(), Some(&mac::HMAC_SHA1));
+        assert!(p.mac.iter().position(|m| *m == mac::HMAC_SHA256).unwrap() < p.mac.iter().position(|m| *m == mac::HMAC_SHA1).unwrap());
+        assert_eq!(p.cipher.last(), Some(&cipher::AES_128_CBC));
+        assert_eq!(p.cipher[0], russh::Preferred::DEFAULT.cipher[0]);
+    }
+
+    #[test]
+    fn legacy_hint_only_for_old_servers() {
+        let old = "No common Kex algorithm - ours: [\"curve25519-sha256\"], theirs: [\"diffie-hellman-group14-sha1\"]";
+        assert!(legacy_hint(old, false).contains("Allow legacy algorithms"));
+        assert_eq!(legacy_hint(old, true), old);
+        let other = "No common Kex algorithm - ours: [\"curve25519-sha256\"], theirs: [\"sntrup761x25519-sha512\"]";
+        assert_eq!(legacy_hint(other, false), other);
+        assert_eq!(legacy_hint("Connection refused", false), "Connection refused");
     }
 
     #[test]

@@ -260,6 +260,10 @@ pub struct Host {
     /// Puerto de FTP / FTPS; None = 21.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_port: Option<u16>,
+    /// Ofrecer tambien intercambios de claves con SHA-1, hmac-sha1 y AES-CBC, para equipos
+    /// viejos que no saben otra cosa (ver `ssh::legacy_prefs`). Apagado salvo que se prenda.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_algos: bool,
 }
 
 impl Host {

@@ -494,6 +494,37 @@ async fn legacy_kex() {
     assert!(b.test_host("f5").await.unwrap().is_none());
 }
 
+/// Un equipo que solo habla SHA-1 y CBC (como un Cisco IE 4010 con IOS 15.2, en el puerto
+/// 2224 del fixture): sin el interruptor del host no conecta y el error dice cual prender;
+/// con el interruptor, conecta.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita los contenedores de tests/ssh-fixture"]
+async fn sha1_only() {
+    let key = std::fs::read_to_string(std::env::var("ETHEREON_TEST_KEY").expect("ETHEREON_TEST_KEY")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
+    b.create("master-password-1").unwrap();
+    b.write(|d| {
+        d.credentials.push(cred("k", CredentialKind::PrivateKey, &key));
+        d.hosts.push(Host { name: "ios".into(), hostname: "127.0.0.1".into(), port: 2224, user: "tester".into(), credential: "k".into(), ..Default::default() });
+        Ok(())
+    })
+    .unwrap();
+    let msg = match b.test_host("ios").await {
+        Ok(Some(e)) => e.to_string(),
+        Err(e) => e.to_string(),
+        Ok(None) => panic!("conecto sin el interruptor"),
+    };
+    assert!(msg.contains("Allow legacy algorithms"), "{msg}");
+    b.write(|d| {
+        d.hosts.iter_mut().find(|h| h.name == "ios").unwrap().legacy_algos = true;
+        Ok(())
+    })
+    .unwrap();
+    trust_all(&b, "ios").await;
+    assert!(b.test_host("ios").await.unwrap().is_none());
+}
+
 /// Varias direcciones por host: gana la primera que contesta con la huella confirmada. Una
 /// direccion muerta no hace esperar, y una que muestra otra huella (otra maquina con la
 /// misma IP en otra red) pierde contra la buena.

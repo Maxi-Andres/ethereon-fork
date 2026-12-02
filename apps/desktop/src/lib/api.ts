@@ -140,6 +140,8 @@ export interface Host {
   file_proto?: FileProto;
   /** Puerto de FTP / FTPS; null = 21. */
   file_port?: number | null;
+  /** Ofrecer tambien SHA-1 y AES-CBC, para equipos viejos (IOS 15.2 y parecidos). */
+  legacy_algos?: boolean;
 }
 
 export type FileProto = "sftp" | "scp" | "ftp" | "ftps";

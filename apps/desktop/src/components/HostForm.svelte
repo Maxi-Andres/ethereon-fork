@@ -62,6 +62,7 @@
   // Protocolo del explorador de archivos (el agente siempre usa SFTP).
   h.file_proto ??= "sftp";
   h.file_port ??= null;
+  h.legacy_algos ??= false;
   const fileProtos: { value: FileProto; label: string; hint: string }[] = [
     { value: "sftp", label: "SFTP", hint: "over SSH (default)" },
     { value: "scp", label: "SCP", hint: "over SSH, for servers and devices without SFTP" },
@@ -228,6 +229,7 @@
       sudo_credential: serial ? null : h.sudo_credential || null,
       policy: ownRules ? policy : null,
       file_port: isFtp && h.file_port ? Number(h.file_port) || null : null,
+      legacy_algos: !serial && !!h.legacy_algos,
     };
     if (await attempt(() => api.hostSave(out, original), "Host saved")) onclose();
     else if (created) {
@@ -296,6 +298,10 @@
       <input bind:value={alts} placeholder="100.64.0.5, nas.tail1234.ts.net:2222" />
       <span class="hint">The same machine elsewhere (LAN, Tailscale). Ethereon tries them all at once and uses the first that answers. Comma separated</span>
     </label>
+    <div class="field" transition:pop={{ start: 0.98 }}>
+      <Switch bind:checked={h.legacy_algos}>Allow legacy algorithms</Switch>
+      <span class="hint">SHA-1 key exchange, hmac-sha1 and AES-CBC, for old devices (Cisco IOS 15.2 and similar). Only used if the device offers nothing newer</span>
+    </div>
   {/if}
 
   <div class="grid2">
