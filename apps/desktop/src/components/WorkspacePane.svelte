@@ -10,21 +10,87 @@
   import { popMember } from "../lib/tiles.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import { tabStyle } from "../lib/hostcolors.svelte";
-  import { pop } from "../lib/motion";
+  import { flipMs, pop } from "../lib/motion";
+  import { flip } from "svelte/animate";
+  import { tick } from "svelte";
 
   let { tab, active }: { tab: TermTab; active: boolean } = $props();
 
   const members = $derived(tab.members ?? []);
   const status = (m: TermTab) => (m.connecting ? "Connecting" : m.alive ? "Connected" : "Disconnected");
 
-  // Flechas arriba/abajo en la lista cambian de terminal.
+  // Flechas arriba/abajo en la lista cambian de terminal; con Alt, la elegida sube o baja.
   function onKey(e: KeyboardEvent) {
     if (editing) return;
-    const i = members.findIndex((m) => m.key === tab.activeMember);
-    if (e.key === "ArrowDown" && i < members.length - 1) tab.activeMember = members[i + 1].key;
-    else if (e.key === "ArrowUp" && i > 0) tab.activeMember = members[i - 1].key;
-    else return;
+    const list = tab.members ?? [];
+    const i = list.findIndex((m) => m.key === tab.activeMember);
+    const j = e.key === "ArrowDown" ? i + 1 : e.key === "ArrowUp" ? i - 1 : -1;
+    if (i < 0 || j < 0 || j >= list.length) return;
     e.preventDefault();
+    if (e.altKey) {
+      const [m] = list.splice(i, 1);
+      list.splice(j, 0, m);
+    } else tab.activeMember = list[j].key;
+  }
+
+  // ---- reordenar arrastrando, como las pestañas de arriba: la que se arrastra sigue al
+  // mouse (sin salirse de la lista mas que media altura) y las otras se deslizan apenas su
+  // centro pasa el de ellas (animate:flip). Cuenta con offsetTop (el lugar de cada una en la
+  // lista, sin el corrimiento ni las animaciones).
+
+  let listEl = $state<HTMLDivElement>()!;
+  let dragKey = $state<number | null>(null);
+  let dy = $state(0);
+  let drag: { key: number; sy: number; grab: number; el: HTMLElement; pointer: number; started: boolean; lastY: number } | null = null;
+
+  function itemDown(e: PointerEvent, key: number) {
+    if (e.button !== 0 || editing || (e.target as HTMLElement).closest("button")) return;
+    const el = e.currentTarget as HTMLElement;
+    drag = { key, sy: e.clientY, grab: e.clientY - el.getBoundingClientRect().top, el, pointer: e.pointerId, started: false, lastY: e.clientY };
+  }
+  function follow(y: number) {
+    if (!drag?.el.isConnected) return;
+    const items = [...listEl.querySelectorAll<HTMLElement>(".item")];
+    if (!items.length) return;
+    const base = listEl.getBoundingClientRect().top - listEl.scrollTop;
+    const h = drag.el.offsetHeight;
+    const last = items[items.length - 1];
+    const want = Math.min(last.offsetTop + last.offsetHeight - h / 2, Math.max(items[0].offsetTop - h / 2, y - base - drag.grab));
+    dy = want - drag.el.offsetTop;
+  }
+  function itemMove(e: PointerEvent) {
+    if (!drag) return;
+    if (!drag.started) {
+      if (Math.abs(e.clientY - drag.sy) < 5) return;
+      drag.started = true;
+      dragKey = drag.key;
+      drag.el.setPointerCapture(drag.pointer);
+    }
+    drag.lastY = e.clientY;
+    follow(e.clientY);
+    const list = tab.members ?? [];
+    const cy = drag.el.offsetTop + dy + drag.el.offsetHeight / 2;
+    const others = [...listEl.querySelectorAll<HTMLElement>(".item")].filter((x) => x !== drag!.el);
+    const to = others.filter((x) => x.offsetTop + x.offsetHeight / 2 < cy).length;
+    const from = list.findIndex((m) => m.key === drag!.key);
+    if (from < 0 || to === from) return;
+    const [m] = list.splice(from, 1);
+    list.splice(to, 0, m);
+    // Cambio su lugar: recalcular el corrimiento para que no salte, y devolverle la captura
+    // del mouse (al moverlo en el DOM el WebView se la saca).
+    tick().then(() => {
+      if (!drag?.started) return;
+      try {
+        drag.el.setPointerCapture(drag.pointer);
+      } catch {}
+      follow(drag.lastY);
+    });
+  }
+  function itemUp() {
+    if (!drag) return;
+    drag = null;
+    dragKey = null;
+    dy = 0;
   }
 
   // ---- cambiar el nombre del grupo
@@ -86,8 +152,10 @@
   }
 </script>
 
+<svelte:window onpointermove={itemMove} onpointerup={itemUp} onpointercancel={itemUp} />
+
 <div class="ws" class:resizing style="grid-template-columns: {listW}px minmax(0, 1fr)">
-  <div class="list card" role="listbox" tabindex="0" aria-label={tab.title} onkeydown={onKey}>
+  <div class="list card" role="listbox" tabindex="0" aria-label={tab.title} onkeydown={onKey} bind:this={listEl}>
     <header>
       {#if editing}
         <input class="rename" bind:value={draft} onkeydown={renameKey} onblur={commit} use:focusSelect aria-label="Group name" />
@@ -102,9 +170,13 @@
         class="item"
         class:on={m.key === tab.activeMember}
         class:solo={members.length < 2}
+        class:dragging={dragKey === m.key}
+        style:transform={dragKey === m.key && dy ? `translateY(${dy}px)` : undefined}
+        animate:flip={{ duration: dragKey === m.key ? 0 : flipMs() }}
         role="option"
         aria-selected={m.key === tab.activeMember}
         tabindex="-1"
+        onpointerdown={(e) => itemDown(e, m.key)}
         onclick={() => (tab.activeMember = m.key)}
         onkeydown={() => {}}
         onauxclick={(e) => e.button === 1 && closeMember(tab, m.key)}
@@ -161,6 +233,8 @@
     user-select: none;
   }
   .list {
+    /* Para medir los renglones (offsetTop) desde la lista. */
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -231,6 +305,27 @@
   }
   .item.on {
     background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  /* Al soltarla vuelve a su lugar deslizandose. */
+  .item {
+    transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  /* La que se arrastra: encima de las otras y opaca (con la ventana translucida se mezclaba
+     con la de abajo, como pasaba con las pestañas), sin animar: sigue al mouse. */
+  .item.dragging {
+    position: relative;
+    z-index: 2;
+    cursor: grabbing;
+    transition: none;
+    background:
+      linear-gradient(color-mix(in srgb, var(--accent) 14%, transparent), color-mix(in srgb, var(--accent) 14%, transparent)),
+      var(--float, var(--bg));
+    box-shadow: var(--pop-shadow);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .item {
+      transition: none;
+    }
   }
   .ic {
     display: grid;

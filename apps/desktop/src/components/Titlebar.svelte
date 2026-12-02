@@ -733,13 +733,17 @@
   }
   /* La que se arrastra va levantada, sobre las otras, y pegada al mouse (sin transicion). */
   /* Con la ventana translucida --panel-2 deja ver lo de atras: encima de otra pestaña se
-     mezclaban los textos. Se pinta sobre --float (casi opaco, el de los menus). */
+     mezclaban los textos. Se pinta sobre --float (casi opaco, el de los menus). Con .bar
+     .tabs adelante para ganarle a .tab.on y a los de cada tema, que vienen despues: la que
+     se arrastra casi siempre es la activa, y si no, seguia translucida. */
+  .bar .tabs .tab.dragging {
+    background:
+      linear-gradient(var(--panel-2), var(--panel-2)),
+      var(--float, var(--bg));
+  }
   .tab.dragging {
     z-index: 3;
     cursor: grabbing;
-    background:
-      linear-gradient(var(--panel-2), var(--panel-2)),
-      var(--float, var(--panel));
     color: var(--text);
     border-color: var(--line-strong);
     box-shadow: var(--pop-shadow);
@@ -793,19 +797,19 @@
     border-color: var(--accent);
     color: var(--text);
   }
-  /* Pestaña de grupo: una segunda tarjeta asoma detras, arriba a la derecha, como una pila,
+  /* Pestaña de grupo: una segunda tarjeta asoma detras, abajo a la derecha, como una pila,
      para distinguirla de una terminal sola. Es una sombra (el relleno y el borde), asi queda
      siempre detras y nunca encima del texto. */
   .tab.grouptab {
     --stack:
-      3px -3px 0 -1px color-mix(in srgb, var(--text) 5%, var(--float, var(--panel))),
-      3px -3px 0 0 var(--line-strong);
+      3px 3px 0 -1px color-mix(in srgb, var(--text) 5%, var(--float, var(--panel))),
+      3px 3px 0 0 var(--line-strong);
     box-shadow: var(--stack);
   }
   .tab.grouptab.on {
     --stack:
-      3px -3px 0 -1px color-mix(in srgb, var(--text) 8%, var(--float, var(--panel-2))),
-      3px -3px 0 0 color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+      3px 3px 0 -1px color-mix(in srgb, var(--text) 8%, var(--float, var(--panel-2))),
+      3px 3px 0 0 color-mix(in srgb, var(--accent) 55%, var(--line-strong));
   }
   .tab.grouptab.dragging {
     box-shadow:
