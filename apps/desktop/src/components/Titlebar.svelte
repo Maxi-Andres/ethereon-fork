@@ -232,12 +232,19 @@
     drop.tabOver = key;
     td.hoverTimer = undefined;
     if (key == null) return;
-    td.hoverTimer = window.setTimeout(() => {
+    const show = () => {
       if (!td?.started || td.hover !== key || !app.terms.some((t) => t.key === key)) return;
+      // Encima para juntarlas en un grupo: se sigue viendo la que se veia (mostrar la otra
+      // parecia que se la habia elegido). Si se corre al borde, ahi si se muestra.
+      if (joinKey === key) {
+        td.hoverTimer = window.setTimeout(show, 150);
+        return;
+      }
       dbg("pestaña: mostrar la de abajo", { key });
       app.activeTerm = key;
       app.view = "terminal";
-    }, HOVER_SHOW);
+    };
+    td.hoverTimer = window.setTimeout(show, HOVER_SHOW);
   }
 
   async function tabUp(e: PointerEvent) {
