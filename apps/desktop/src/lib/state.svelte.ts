@@ -53,6 +53,8 @@ export interface TermTab {
    *  `layout`, en cambio, van en mosaico (ver tiles.svelte.ts). */
   members?: TermTab[];
   activeMember?: number;
+  /** Grupo recien creado: su lista abre el nombre para cambiarlo (y lo apaga). */
+  rename?: boolean;
   /** Como se reparten los paneles de una pestaña en mosaico. */
   layout?: import("./tiles.svelte").Tile;
   /** El panel con el foco, en mosaico. */

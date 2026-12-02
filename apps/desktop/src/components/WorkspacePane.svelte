@@ -46,6 +46,12 @@
     if (e.key === "Enter") commit();
     else if (e.key === "Escape") editing = false;
   }
+  // Recien creado desde "Add to group → New group": el nombre ya abierto para escribirlo.
+  $effect(() => {
+    if (!tab.rename) return;
+    tab.rename = false;
+    rename();
+  });
   const focusSelect = (el: HTMLInputElement) => {
     el.focus();
     el.select();

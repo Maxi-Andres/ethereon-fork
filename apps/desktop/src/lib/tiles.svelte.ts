@@ -316,13 +316,13 @@ export function barTabAt(x: number): number | null {
   return el ? Number(el.dataset.key) : null;
 }
 
-// ---- grupos (la lista a la izquierda, como "Open all"): soltar una pestaña en el medio de
-// otra de la barra las junta. Sin cortar ninguna sesion, igual que el mosaico.
+// ---- grupos (la lista a la izquierda, como "Open all"): clic derecho en una pestaña → "Add
+// to group". Sin cortar ninguna sesion, igual que el mosaico.
 
 const isGroup = (t: TermTab) => !!t.members && !t.layout;
 
-/** Soltar la pestaña `src` sobre `dst` en la barra hace algo: las junta en un grupo, la suma
- *  al grupo que ya es `dst`, o si `dst` es un mosaico, la suma como panel. */
+/** La pestaña `src` se puede sumar a `dst`: si `dst` es una terminal sola, quedan juntas en
+ *  un grupo; si ya es un grupo, se suma; si es un mosaico, entra como panel. */
 export function canGroup(src: TermTab, dst: TermTab) {
   if (src === dst || src.sftp || dst.sftp) return false;
   if (dst.layout) return splittable(src);
@@ -343,22 +343,47 @@ export async function groupInto(from: number, to: number) {
   for (const m of list) if (!m.approvals) got.push(await successor(m));
   if (!got.length) return;
   src.moving = true;
-  if (!isGroup(dst)) {
-    // La terminal de `dst` pasa a ser la primera de la lista. La pestaña se dibuja con otro
-    // componente (WorkspacePane): la terminal se estaciona y la toma su lugar en la lista.
-    const first = await successor(dst);
-    dst.moving = false;
-    dst.members = [first];
-    dst.title = freeTitle("Group");
-    dst.host = dst.title;
-    for (const k of ["local", "cwd", "sid", "error", "failedAt", "connecting", "adopt", "attach", "size", "highlight"] as const) dst[k] = undefined;
-    dst.alive = true;
-  }
+  if (!isGroup(dst)) await toGroup(dst);
   dst.members!.push(...got);
   dst.activeMember = got[0].key;
   closeTerminal(from);
   app.activeTerm = dst.key;
   app.view = "terminal";
+}
+
+/** Una pestaña con una terminal pasa a ser un grupo con esa sola terminal. La pestaña se
+ *  dibuja con otro componente (WorkspacePane): la terminal se estaciona y la toma su lugar en
+ *  la lista, sin cortar la sesion. */
+async function toGroup(t: TermTab) {
+  const first = await successor(t);
+  t.moving = false;
+  t.members = [first];
+  t.activeMember = first.key;
+  t.title = freeTitle("Group");
+  t.host = t.title;
+  for (const k of ["local", "cwd", "sid", "error", "failedAt", "connecting", "adopt", "attach", "size", "highlight"] as const) t[k] = undefined;
+  t.alive = true;
+}
+
+/** "Add to group → New group" (clic derecho en la pestaña): un grupo nuevo con esta terminal,
+ *  con el nombre listo para cambiar. */
+export async function newGroup(key: number) {
+  const t = app.terms.find((x) => x.key === key);
+  if (!t || t.sftp || t.approvals || t.members) return;
+  await toGroup(t);
+  t.rename = true;
+  app.activeTerm = t.key;
+  app.view = "terminal";
+}
+
+/** "Ungroup": cada terminal del grupo vuelve a su propia pestaña, en el mismo orden y sin
+ *  cortar ninguna sesion. La ultima se queda con la pestaña del grupo (ver dissolveGroup). */
+export async function ungroup(ws: TermTab) {
+  if (!isGroup(ws)) return;
+  while ((ws.members?.length ?? 0) > 1) await popMember(ws, ws.members![ws.members!.length - 1].key);
+  // Con una sola terminal (o la que quedo) el grupo vuelve a ser una pestaña comun.
+  dissolveGroup(ws);
+  app.activeTerm = ws.key;
 }
 
 /** Saca una terminal de un grupo a una pestaña propia, sin cortar la sesion. Devuelve la

@@ -18,7 +18,7 @@
   import { flipMs, pop } from "../lib/motion";
   import { flip } from "svelte/animate";
   import { tick } from "svelte";
-  import { barTabAt, canGroup, drop, groupInto, mergeInto, popMember, splittable, tileAt } from "../lib/tiles.svelte";
+  import { canGroup, drop, groupInto, mergeInto, newGroup, popMember, splittable, tileAt, ungroup } from "../lib/tiles.svelte";
   import { dbg, sw } from "../lib/debug.svelte";
 
   let { locked = false }: { locked?: boolean } = $props();
@@ -39,10 +39,10 @@
 
   // ---- arrastrar pestañas: reordenar, o soltar fuera de la ventana para abrirla aparte
 
-  // Bajarla a las terminales la suma a la pestaña que se ve, al costado del panel que se
-  // marca (mosaico). Mientras se arrastra queda la que se veia; quedarse un momento encima
-  // de otra pestaña muestra esa, para soltar ahi. Al soltar sin sumarla a nada, vuelve la
-  // que se veia al empezar.
+  // En la fila se reordena como en Chrome (ver reorder). Bajarla a las terminales la suma a la
+  // pestaña que se ve, al costado del panel que se marca (mosaico). Al soltar sin sumarla a
+  // nada, vuelve la que se veia al empezar. Para juntarlas en un grupo: clic derecho → "Add to
+  // group" (arrastrando una encima de otra no se sentia bien).
   let td: {
     key: number;
     sx: number;
@@ -51,9 +51,6 @@
     out: boolean;
     /** Lo que se veia al empezar a arrastrar. */
     orig: { view: typeof app.view; active: number };
-    /** La pestaña bajo el mouse y desde cuando (para mostrarla si se queda ahi). */
-    hover?: number;
-    hoverTimer?: number;
     /** La pestaña en la barra, y de donde se la agarro (para que vaya bajo el mouse). */
     el: HTMLElement;
     grab: number;
@@ -66,11 +63,8 @@
    *  vuelve a su lugar y la sigue un rotulo. */
   let away = $state(false);
   let lastX = 0;
-  /** La pestaña en cuyo medio esta el mouse: soltar ahi las junta en un grupo (ver groupInto).
-   *  Los costados siguen siendo para reordenar. */
-  let joinKey = $state<number | null>(null);
-  const joinTab = $derived(joinKey != null ? app.terms.find((t) => t.key === joinKey) : undefined);
-  /** La pestaña que acaba de recibir a otra: hace un pulso corto, para que se note donde fue. */
+  /** La pestaña que acaba de recibir a otra ("Add to group"): hace un pulso corto, para que se
+   *  note a donde fue. */
   let merged = $state<number | null>(null);
   async function joinTabs(from: number, to: number) {
     await groupInto(from, to);
@@ -78,7 +72,9 @@
     setTimeout(() => merged === to && (merged = null), 650);
   }
 
-  /** Pone la que se arrastra bajo el mouse, sin salirse de la fila de pestañas. Cuenta con
+  /** Pone la que se arrastra bajo el mouse, como en Chrome. Puede salirse de la fila hasta la
+   *  mitad de su ancho: asi su centro siempre llega a pasar el de la primera o la ultima (con
+   *  dos pestañas, una ancha no alcanzaba a pasar a una angosta y no se cambiaban). Cuenta con
    *  offsetLeft (la posicion en la fila, sin el corrimiento ni las animaciones). */
   function follow(x: number) {
     if (!td?.started || !td.el.isConnected) return;
@@ -86,11 +82,10 @@
     if (!row.length) return;
     const base = tabsEl.getBoundingClientRect().left - tabsEl.scrollLeft;
     const last = row[row.length - 1];
-    const want = Math.min(last.offsetLeft + last.offsetWidth - td.el.offsetWidth, Math.max(row[0].offsetLeft, x - base - td.grab));
+    const over = td.el.offsetWidth / 2;
+    const want = Math.min(last.offsetLeft + last.offsetWidth - td.el.offsetWidth + over, Math.max(row[0].offsetLeft - over, x - base - td.grab));
     dx = want - td.el.offsetLeft;
   }
-  /** Cuanto hay que quedarse encima de una pestaña para que se muestre. */
-  const HOVER_SHOW = 450;
   /** La otra ventana a la que se le esta mandando donde esta el cursor (para que muestre su
    *  pestaña de abajo). */
   let hoverWin: string | null = null;
@@ -100,7 +95,7 @@
     if (label) invoke("drag_hover", { label, leave: false }).catch(() => {});
   }
   let dragKey = $state<number | null>(null);
-  // Con muchas pestañas se achican y muestran menos (ver .slim y .tiny). Se decide con el lugar
+  // Con muchas pestañas se achican y muestran menos (ver .slim). Se decide con el lugar
   // que le toca a cada una (lo que hay para pestañas / cuantas), igual para todas: con el
   // ancho de cada una, la que se achicaba perdia contenido y no volvia a crecer.
   let tabsW = $state(0);
@@ -109,14 +104,61 @@
   let newW = $state(0);
   const fixedW = $derived(vaultW + newW);
   const SLIM = 120;
-  const TINY = 64;
   const share = $derived.by(() => {
     const open = app.terms.filter((t) => !t.collapsed).length;
     const folded = app.terms.length - open;
     const room = tabsW + dragW - fixedW - folded * 42 - (app.terms.length + 2) * 6;
     return open ? room / open : Infinity;
   });
-  const crowd = $derived(share < TINY ? "tiny" : share < SLIM ? "slim" : "");
+  // Si no entran ni angostas, no se achican mas: la fila se desplaza de costado (como en VS
+  // Code), con la rueda, la barrita de abajo o arrastrando una pestaña hasta el borde.
+  const crowd = $derived(share < SLIM ? "slim" : "");
+  /** Hay mas pestañas de las que se ven: la fila no sirve para arrastrar la ventana (si no,
+   *  agarrar la barrita para desplazarla movia la ventana). */
+  let scrollable = $state(false);
+  function measure() {
+    if (tabsEl) scrollable = tabsEl.scrollWidth > tabsEl.clientWidth + 1;
+  }
+  $effect(() => {
+    void app.terms.length;
+    void tabsW;
+    void crowd;
+    tick().then(measure);
+  });
+  onMount(() => {
+    // La rueda (vertical) desplaza la fila. No pasiva: si no, no se puede frenar el scroll.
+    const wheel = (e: WheelEvent) => {
+      if (!scrollable || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      e.preventDefault();
+      tabsEl.scrollLeft += e.deltaY;
+    };
+    tabsEl.addEventListener("wheel", wheel, { passive: false });
+    return () => tabsEl.removeEventListener("wheel", wheel);
+  });
+  // La pestaña que se ve queda a la vista (no mientras se arrastra: ahi manda el mouse).
+  $effect(() => {
+    const k = app.activeTerm;
+    if (app.view !== "terminal" || dragKey != null) return;
+    tick().then(() => tabsEl?.querySelector(`.tab[data-key="${k}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+  });
+
+  /** Arrastrando cerca de un borde de la fila, la desplaza (mas rapido cuanto mas cerca). */
+  let scrollV = 0;
+  let scrollRaf = 0;
+  function autoScroll(x: number) {
+    const r = tabsEl.getBoundingClientRect();
+    const zone = 48;
+    scrollV = !scrollable ? 0 : x < r.left + zone ? -Math.ceil((r.left + zone - x) / 4) : x > r.right - zone ? Math.ceil((x - r.right + zone) / 4) : 0;
+    if (scrollV && !scrollRaf) scrollRaf = requestAnimationFrame(scrollStep);
+  }
+  function scrollStep() {
+    scrollRaf = 0;
+    if (!td?.started || !scrollV) return;
+    const before = tabsEl.scrollLeft;
+    tabsEl.scrollLeft += scrollV;
+    if (tabsEl.scrollLeft !== before) follow(lastX);
+    scrollRaf = requestAnimationFrame(scrollStep);
+  }
   let dragOut = $state(false);
   /** Otra ventana de Ethereon bajo el cursor: soltar ahi pasa la pestaña a esa ventana. */
   let dropOn = $state<{ label: string; name: string } | null>(null);
@@ -144,7 +186,6 @@
       dbg("pestaña: empieza arrastre", { key: td.key }, true);
     }
     if (!td.started) return;
-    joinKey = null;
     const inside = e.clientY >= -16 && e.clientX >= -16 && e.clientX <= innerWidth + 16 && e.clientY <= innerHeight + 16;
     const barBottom = tabsEl.closest(".bar")?.getBoundingClientRect().bottom ?? 46;
     lastX = e.clientX;
@@ -154,7 +195,6 @@
     else follow(e.clientX);
     const dragged = app.terms.find((t) => t.key === td!.key);
     if (inside && e.clientY > barBottom + 8 && dragged && splittable(dragged) && app.terms.length > 1) {
-      hoverTab(null);
       const hit = tileAt(e.clientX, e.clientY);
       drop.hint = hit && hit.tab !== td.key ? hit : null;
       if (drop.hint) {
@@ -170,7 +210,6 @@
     td.out = e.clientY < -16 || e.clientY > 110 || e.clientX < -16 || e.clientX > innerWidth + 16;
     dragOut = td.out;
     if (td.out) {
-      hoverTab(null);
       // Cada tanto: ¿esta encima de otra ventana de Ethereon?
       const now = Date.now();
       if (now - lastAsk > 120) {
@@ -186,30 +225,22 @@
     dropOn = null;
     hoverWindow(null);
     if (e.clientY > barBottom + 8) return;
-    // Cuenta el centro de la pestaña que se arrastra, no el mouse: lo que se mira es una
-    // pestaña encima de la otra, y se la puede haber agarrado de cualquier punto. Por la
-    // posicion de cada una en la fila (las otras pueden estar deslizandose).
-    const base = tabsEl.getBoundingClientRect().left - tabsEl.scrollLeft;
-    const cx = base + td.el.offsetLeft + dx + td.el.offsetWidth / 2;
-    const overKey = barTabAt(cx);
-    hoverTab(overKey !== td.key ? overKey : null);
-    if (overKey == null) return;
+    autoScroll(e.clientX);
+    reorder();
+  }
+
+  /** Como en Chrome: el lugar de la que se arrastra es despues de todas las otras cuyo centro
+   *  quedo a la izquierda del suyo. Las otras se deslizan apenas su centro pasa (animate:flip),
+   *  aunque se mueva rapido y pase varias de una. Cuenta con la posicion de cada una en la
+   *  fila (offsetLeft), no con donde se ven mientras se deslizan. Despues del cambio su centro
+   *  queda sobre su propio lugar, asi que no se vuelven a cambiar solas. */
+  function reorder() {
+    if (!td?.started || away) return;
+    const others = [...tabsEl.querySelectorAll<HTMLElement>(".tab[data-key]")].filter((el) => el !== td!.el);
+    const cx = td.el.offsetLeft + dx + td.el.offsetWidth / 2;
+    const to = others.filter((el) => el.offsetLeft + el.offsetWidth / 2 < cx).length;
     const from = app.terms.findIndex((t) => t.key === td!.key);
-    const to = app.terms.findIndex((t) => t.key === overKey);
-    if (from < 0 || to < 0 || from === to) return;
-    const over = tabsEl.querySelector<HTMLElement>(`.tab[data-key="${overKey}"]`);
-    if (!over) return;
-    const left = base + over.offsetLeft;
-    const w = over.offsetWidth;
-    const f = (cx - left) / w;
-    // Si se pueden juntar: con el centro en la franja ancha del medio de la otra (22 a 78 %)
-    // se juntan al soltar; pasada esa franja se cambian de lugar. Si no se pueden juntar, se
-    // cambian apenas pasa la mitad, como en un navegador. Despues del cambio el centro queda
-    // sobre el lugar de la que se arrastra, asi que no se vuelven a cambiar solas.
-    const joinable = canGroup(app.terms[from], app.terms[to]);
-    const edge = joinable ? 0.22 : 0.5;
-    if (joinable && f > edge && f < 1 - edge) joinKey = overKey;
-    if ((from < to && f < 1 - edge) || (from > to && f > edge)) return;
+    if (from < 0 || to === from) return;
     const [t] = app.terms.splice(from, 1);
     app.terms.splice(to, 0, t);
     // Cambio su lugar en la fila: recalcular el corrimiento para que no salte. Al moverla en
@@ -224,35 +255,12 @@
     });
   }
 
-  /** El mouse esta sobre otra pestaña mientras se arrastra: si se queda, se muestra esa. */
-  function hoverTab(key: number | null) {
-    if (!td || td.hover === (key ?? undefined)) return;
-    clearTimeout(td.hoverTimer);
-    td.hover = key ?? undefined;
-    drop.tabOver = key;
-    td.hoverTimer = undefined;
-    if (key == null) return;
-    const show = () => {
-      if (!td?.started || td.hover !== key || !app.terms.some((t) => t.key === key)) return;
-      // Encima para juntarlas en un grupo: se sigue viendo la que se veia (mostrar la otra
-      // parecia que se la habia elegido). Si se corre al borde, ahi si se muestra.
-      if (joinKey === key) {
-        td.hoverTimer = window.setTimeout(show, 150);
-        return;
-      }
-      dbg("pestaña: mostrar la de abajo", { key });
-      app.activeTerm = key;
-      app.view = "terminal";
-    };
-    td.hoverTimer = window.setTimeout(show, HOVER_SHOW);
-  }
 
   async function tabUp(e: PointerEvent) {
     // Escucha en toda la ventana: un clic en cualquier lado no tiene que tocar `drop` (lo usan
     // tambien el arrastre de paneles y mover con el teclado).
     if (!td) return;
     const d = td;
-    clearTimeout(d?.hoverTimer);
     drop.tabOver = null;
     // La otra ventana que mostraba su pestaña: si no se suelta ahi, vuelve a lo que tenia.
     const hw = hoverWin;
@@ -268,14 +276,11 @@
     drop.ghost = null;
     const hint = drop.hint;
     drop.hint = null;
-    const join = joinKey;
-    joinKey = null;
     dbg("pestaña: soltar", { key: d?.key, started: d?.started, out: d?.out, hint, orig: d?.orig, view: app.view, active: app.activeTerm }, true);
     if (!d?.started) return;
     suppressClick = true;
     setTimeout(() => (suppressClick = false), 0);
     if (hint) return mergeInto(d.key, hint.tab, hint.leaf, hint.side);
-    if (join != null && !d.out) return joinTabs(d.key, join);
     if (!d.out) {
       // No se sumo a ninguna: vuelve lo que se veia al empezar.
       if (app.terms.some((t) => t.key === d.orig.active)) app.activeTerm = d.orig.active;
@@ -295,7 +300,7 @@
    *  WorkspacePane), no de la pestaña entera. Entonces va donde se hizo el clic (`y`). */
   let menu = $state<{ x: number; y?: number; key: number; member?: number; wins: { label: string; name: string }[] } | null>(null);
   /** Dentro del menu: la lista de colores o de iconos del host. */
-  let sub = $state<null | "colors" | "icon">(null);
+  let sub = $state<null | "colors" | "icon" | "group">(null);
   async function tabMenu(e: MouseEvent, key: number) {
     e.preventDefault();
     const wins = await otherWindows();
@@ -358,6 +363,10 @@
   const hlTab = $derived(menuMember ?? menuTab);
   /** El menu es de una pestaña de grupo entera (no de una de sus terminales). */
   const menuGroup = $derived(!menuMember && menuTab?.members && !menuTab.layout ? menuTab : undefined);
+  /** "Add to group": los grupos abiertos a los que se puede sumar esta pestaña, y si puede
+   *  empezar uno nuevo (una terminal sola; un mosaico se suma a uno que ya existe). */
+  const groupTargets = $derived(menuTab && !menuMember ? app.terms.filter((g) => g !== menuTab && g.members && !g.layout && canGroup(menuTab!, g)) : []);
+  const canNewGroup = $derived(!!menuTab && !menuMember && !menuTab.members && !menuTab.sftp && !menuTab.approvals);
   function toggle(field: "locked" | "collapsed") {
     const t = menuTab;
     menu = null;
@@ -388,7 +397,7 @@
       <button class="ham" title="Sidebar (Ctrl B)" onclick={toggleSidebar}><Menu size={17} /></button>
     {/if}
 
-    <div class="tabs" class:crowded={crowd !== ""} data-tauri-drag-region bind:this={tabsEl} bind:clientWidth={tabsW}>
+    <div class="tabs" class:crowded={crowd !== ""} data-tauri-drag-region={scrollable ? "false" : ""} bind:this={tabsEl} bind:clientWidth={tabsW} onscroll={() => td?.started && follow(lastX)}>
       {#if !detached}
         <button class="tab vault" bind:offsetWidth={vaultW} class:on={!onTerm} title="Vault (Ctrl 1)" onclick={() => goToTab(0)}>
           <img src="/icon.svg" alt="" width="16" height="16" />
@@ -400,18 +409,16 @@
           in:pop={{ start: 0.85 }}
           animate:flip={{ duration: dragKey === t.key ? 0 : flipMs() }}
           class="tab"
-          style:transform={dragKey === t.key && (dx || joinKey != null) ? `translateX(${dx}px)${joinKey != null ? " scale(0.82)" : ""}` : undefined}
+          style:transform={dragKey === t.key && dx ? `translateX(${dx}px)` : undefined}
           class:on={onTerm && app.activeTerm === t.key}
           class:dragging={dragKey === t.key}
           class:away={dragKey === t.key && away}
           class:out={dragKey === t.key && dragOut}
-          class:joining={dragKey === t.key && joinKey != null}
           class:collapsed={t.collapsed}
           class:slim={!t.collapsed && crowd === "slim"}
-          class:tiny={!t.collapsed && crowd === "tiny"}
           class:dropover={drop.tabOver === t.key}
-          class:joinover={joinKey === t.key}
           class:merged={merged === t.key}
+          class:grouptab={!!t.members && !t.layout}
           data-key={t.key}
           role="button"
           tabindex="0"
@@ -430,7 +437,6 @@
             <span class="label ellipsis"><Scramble text={t.title} /></span>
             {#if t.members}<span class="n">· {t.members.length}</span>{:else if t.approvals && app.approvals.length}<span class="n">· {app.approvals.length}</span>{/if}
           {/if}
-          {#if joinKey === t.key}<span class="join-badge" aria-hidden="true"><Plus size={10} strokeWidth={3} /></span>{/if}
           {#if t.locked}
             <span class="lock" title="Locked"><Lock size={t.collapsed ? 10 : 11} /></span>
           {:else if !t.collapsed}
@@ -448,8 +454,6 @@
     </div>
     {#if dragKey && drop.hint}
       <span class="out-hint">Release to put it {drop.hint.side === "left" || drop.hint.side === "right" ? `to the ${drop.hint.side}` : drop.hint.side === "top" ? "above" : "below"}</span>
-    {:else if dragKey && joinTab}
-      <span class="out-hint">{joinTab.layout ? `Release to add it to ${joinTab.title}` : joinTab.members ? `Release to add it to the group ${joinTab.title}` : `Release to group it with ${joinTab.title}`}</span>
     {:else if dragOut}
       <span class="out-hint">{dropOn ? `Release to move it to ${dropOn.name}` : "Release to open it in a new window"}</span>
     {/if}
@@ -480,6 +484,31 @@
         {#each menu.wins as w (w.label)}
           <button role="menuitem" onclick={() => act((k) => moveTab(k, w.label))}>Move to {w.name}</button>
         {/each}
+        {#if menuGroup}
+          <button role="menuitem" onclick={() => {
+            const g = menuGroup;
+            menu = null;
+            if (g) ungroup(g);
+          }} title="Each terminal goes back to its own tab">Ungroup</button>
+        {/if}
+        {#if menuTab && (canNewGroup || groupTargets.length)}
+          <button role="menuitem" class="sub" class:open={sub === "group"} onclick={() => (sub = sub === "group" ? null : "group")}>
+            <span class="ico"><Layers size={14} /></span>
+            Add to group
+          </button>
+          {#if sub === "group"}
+            <div class="pick groups" transition:pop>
+              {#if canNewGroup}
+                <button onclick={() => act((k) => newGroup(k))}><Plus size={13} />New group</button>
+              {/if}
+              {#each groupTargets as g (g.key)}
+                <button onclick={() => act((k) => joinTabs(k, g.key))}>
+                  <Layers size={13} /><span class="ellipsis">{g.title}</span><span class="hint">{g.members?.length}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        {/if}
         <hr />
         <button role="menuitem" onclick={() => toggle("locked")}>{menuTab?.locked ? "Unlock tab" : "Lock tab (can't be closed)"}</button>
         <button role="menuitem" onclick={() => toggle("collapsed")}>{menuTab?.collapsed ? "Expand tab" : "Collapse to icon"}</button>
@@ -656,11 +685,29 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
-    overflow: hidden;
+    /* Con muchas pestañas se desplaza de costado. La barrita (3 px) siempre ocupa su lugar,
+       asi las pestañas no saltan cuando aparece; solo se ve al pasar el mouse. */
+    overflow-x: scroll;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
     /* Para medir las pestañas en la fila (offsetLeft) y que no se corte la sombra de la que
        se arrastra. */
     position: relative;
-    padding: 6px 0;
+    padding: 7px 0 4px;
+  }
+  .tabs::-webkit-scrollbar {
+    height: 3px;
+  }
+  .tabs::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .tabs::-webkit-scrollbar-thumb {
+    border-radius: 2px;
+    background: transparent;
+  }
+  .tabs:hover::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--text-3) 60%, transparent);
   }
   .tab {
     display: flex;
@@ -746,67 +793,26 @@
     border-color: var(--accent);
     color: var(--text);
   }
-  /* Juntar en un grupo: la que se arrastra se achica y se apaga (sin texto, para no pisar
-     el de la otra), como si entrara; la de abajo se enciende y muestra una tarjeta detras,
-     como una pila, y un "+". */
-  .tab.dragging.joining {
-    opacity: 0.4;
-    box-shadow: none;
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 22%, var(--panel));
-    transition:
-      opacity 0.15s,
-      background 0.15s;
+  /* Pestaña de grupo: una segunda tarjeta asoma detras, arriba a la derecha, como una pila,
+     para distinguirla de una terminal sola. Es una sombra (el relleno y el borde), asi queda
+     siempre detras y nunca encima del texto. */
+  .tab.grouptab {
+    --stack:
+      3px -3px 0 -1px color-mix(in srgb, var(--text) 5%, var(--float, var(--panel))),
+      3px -3px 0 0 var(--line-strong);
+    box-shadow: var(--stack);
   }
-  .tab.joining > * {
-    visibility: hidden;
+  .tab.grouptab.on {
+    --stack:
+      3px -3px 0 -1px color-mix(in srgb, var(--text) 8%, var(--float, var(--panel-2))),
+      3px -3px 0 0 color-mix(in srgb, var(--accent) 55%, var(--line-strong));
   }
-  .tab.joinover {
-    position: relative;
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 16%, var(--panel));
-    color: var(--text);
-    transform: translateY(2px);
+  .tab.grouptab.dragging {
+    box-shadow:
+      var(--stack),
+      var(--pop-shadow);
   }
-  .tab.joinover::before {
-    content: "";
-    position: absolute;
-    inset: calc(-1 * var(--border));
-    z-index: -1;
-    border-radius: inherit;
-    border: var(--border) solid color-mix(in srgb, var(--accent) 70%, transparent);
-    background:
-      linear-gradient(var(--panel-2), var(--panel-2)),
-      var(--float, var(--panel));
-    transform: translate(4px, -5px);
-    animation: stack-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-  @keyframes stack-in {
-    from {
-      transform: none;
-      opacity: 0;
-    }
-  }
-  .join-badge {
-    position: absolute;
-    top: -6px;
-    right: -6px;
-    display: grid;
-    place-items: center;
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: var(--accent-ink);
-    box-shadow: 0 0 0 2px var(--bg);
-    animation: badge-in 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
-  }
-  @keyframes badge-in {
-    from {
-      transform: scale(0);
-    }
-  }
-  /* Al soltar: la que recibio a la otra hace un pulso. */
+  /* "Add to group": el grupo que la recibio hace un pulso. */
   .tab.merged {
     animation: merge-pop 0.6s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
@@ -822,8 +828,6 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .tab.joinover::before,
-    .join-badge,
     .tab.merged {
       animation: none;
     }
@@ -910,6 +914,23 @@
     flex-direction: column;
     max-height: 240px;
     overflow-y: auto;
+  }
+  .pick.groups {
+    display: flex;
+    flex-direction: column;
+    max-height: 240px;
+    overflow-y: auto;
+  }
+  .pick.groups button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    font-size: 12.5px;
+    min-width: 0;
+  }
+  .pick.groups .hint {
+    margin-left: auto;
   }
   .pick.colors button {
     display: flex;
@@ -1032,13 +1053,12 @@
     opacity: 1;
     background: var(--hover);
   }
-  /* Muchas pestañas. Angostas: la X sale del flujo y aparece encima del borde derecho solo en
+  /* Muchas pestañas: angostas, la X sale del flujo y aparece encima del borde derecho solo en
      la activa o bajo el mouse (si entrara y saliera del flujo, las pestañas saltarian al pasar
-     el mouse), y el nombre se queda con el lugar. Muy angostas: solo el icono, como una
-     colapsada; el nombre esta en el tooltip y se cierra con el boton del medio o Ctrl W. */
-  /* Todas del mismo ancho, que se achica parejo si no entran (el contenido no sirve de medida:
-     en .tiny es solo el icono). La fila toma todo el lugar libre: medida por su contenido
-     quedaba angosta y el resto se lo llevaba .drag. */
+     el mouse), y el nombre se queda con el lugar. Todas del mismo ancho y no se achican mas:
+     si no entran, la fila se desplaza de costado (antes se seguian achicando hasta quedar
+     en el icono, y al arrastrar cambiaban de ancho y saltaban). La fila toma todo el lugar
+     libre: medida por su contenido quedaba angosta y el resto se lo llevaba .drag. */
   .tabs.crowded {
     flex: 1 1 0;
   }
@@ -1047,10 +1067,7 @@
     flex: 0 0 24px;
   }
   .tab.slim {
-    flex: 0 1 120px;
-  }
-  .tab.tiny {
-    flex: 0 1 40px;
+    flex: 0 0 120px;
   }
   .tab.slim {
     position: relative;
@@ -1074,16 +1091,6 @@
   }
   .tab.slim .x:hover {
     opacity: 1;
-  }
-  .tab.tiny {
-    justify-content: center;
-    gap: 0;
-    padding: 0;
-  }
-  .tab.tiny .label,
-  .tab.tiny .n,
-  .tab.tiny .x {
-    display: none;
   }
   /* Colapsada: solo el icono (y el candado chico en la esquina si esta bloqueada). */
   .tab.collapsed {
