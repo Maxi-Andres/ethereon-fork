@@ -95,6 +95,8 @@ const defaults = () => ({
     /** Sugerencias en gris mientras se escribe en una shell local (como Warp o fish): del
      *  historial y, para rutas, de las carpetas. Se aceptan con el atajo "acceptSuggestion". */
     suggest: true,
+    /** Ancho de la lista de terminales de un grupo (px); se cambia arrastrando su borde. */
+    groupListW: 250,
   },
   files: {
     /** Donde arranca el panel de esta PC en SFTP: el Escritorio, la carpeta del usuario u otra. */

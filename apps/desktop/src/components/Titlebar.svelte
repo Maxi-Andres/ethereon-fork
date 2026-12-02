@@ -9,15 +9,16 @@
   import { api, type Host } from "../lib/api";
   import Logo from "./Logo.svelte";
   import { hostIcon, ICONS, iconOptions } from "../lib/icons";
+  import { highlightOf } from "../lib/hostcolors.svelte";
   import { SCHEMES } from "../lib/termschemes";
   import { prefs, pretty } from "../lib/prefs.svelte";
   import Scramble from "./Scramble.svelte";
   import { onMount } from "svelte";
-  import { app, attempt, closeTab, goToTab, openApprovals, rememberVaultView, toggleSidebar } from "../lib/state.svelte";
+  import { app, attempt, closeMember, closeTab, goToTab, openApprovals, rememberVaultView, toggleSidebar } from "../lib/state.svelte";
   import { flipMs, pop } from "../lib/motion";
   import { flip } from "svelte/animate";
   import { tick } from "svelte";
-  import { barTabAt, drop, mergeInto, splittable, tileAt } from "../lib/tiles.svelte";
+  import { barTabAt, canGroup, drop, groupInto, mergeInto, popMember, splittable, tileAt } from "../lib/tiles.svelte";
   import { dbg, sw } from "../lib/debug.svelte";
 
   let { locked = false }: { locked?: boolean } = $props();
@@ -65,6 +66,17 @@
    *  vuelve a su lugar y la sigue un rotulo. */
   let away = $state(false);
   let lastX = 0;
+  /** La pestaña en cuyo medio esta el mouse: soltar ahi las junta en un grupo (ver groupInto).
+   *  Los costados siguen siendo para reordenar. */
+  let joinKey = $state<number | null>(null);
+  const joinTab = $derived(joinKey != null ? app.terms.find((t) => t.key === joinKey) : undefined);
+  /** La pestaña que acaba de recibir a otra: hace un pulso corto, para que se note donde fue. */
+  let merged = $state<number | null>(null);
+  async function joinTabs(from: number, to: number) {
+    await groupInto(from, to);
+    merged = to;
+    setTimeout(() => merged === to && (merged = null), 650);
+  }
 
   /** Pone la que se arrastra bajo el mouse, sin salirse de la fila de pestañas. Cuenta con
    *  offsetLeft (la posicion en la fila, sin el corrimiento ni las animaciones). */
@@ -132,6 +144,7 @@
       dbg("pestaña: empieza arrastre", { key: td.key }, true);
     }
     if (!td.started) return;
+    joinKey = null;
     const inside = e.clientY >= -16 && e.clientX >= -16 && e.clientX <= innerWidth + 16 && e.clientY <= innerHeight + 16;
     const barBottom = tabsEl.closest(".bar")?.getBoundingClientRect().bottom ?? 46;
     lastX = e.clientX;
@@ -173,23 +186,30 @@
     dropOn = null;
     hoverWindow(null);
     if (e.clientY > barBottom + 8) return;
-    // Por la posicion de cada una en la fila: la que se arrastra va corrida bajo el mouse y
-    // las otras pueden estar deslizandose.
-    const overKey = barTabAt(e.clientX);
+    // Cuenta el centro de la pestaña que se arrastra, no el mouse: lo que se mira es una
+    // pestaña encima de la otra, y se la puede haber agarrado de cualquier punto. Por la
+    // posicion de cada una en la fila (las otras pueden estar deslizandose).
+    const base = tabsEl.getBoundingClientRect().left - tabsEl.scrollLeft;
+    const cx = base + td.el.offsetLeft + dx + td.el.offsetWidth / 2;
+    const overKey = barTabAt(cx);
     hoverTab(overKey !== td.key ? overKey : null);
     if (overKey == null) return;
     const from = app.terms.findIndex((t) => t.key === td!.key);
     const to = app.terms.findIndex((t) => t.key === overKey);
     if (from < 0 || to < 0 || from === to) return;
-    // Se cambian de lugar recien en el ultimo cuarto de la otra (del lado hacia donde se
-    // va). El medio queda para quedarse encima y verla antes de soltar. Pasado ese punto el
-    // mouse queda sobre el lugar de la que se arrastra, asi que no se vuelven a cambiar solas
-    // aunque tengan distinto ancho.
     const over = tabsEl.querySelector<HTMLElement>(`.tab[data-key="${overKey}"]`);
     if (!over) return;
-    const left = tabsEl.getBoundingClientRect().left - tabsEl.scrollLeft + over.offsetLeft;
+    const left = base + over.offsetLeft;
     const w = over.offsetWidth;
-    if ((from < to && e.clientX < left + w * 0.75) || (from > to && e.clientX > left + w * 0.25)) return;
+    const f = (cx - left) / w;
+    // Si se pueden juntar: con el centro en la franja ancha del medio de la otra (22 a 78 %)
+    // se juntan al soltar; pasada esa franja se cambian de lugar. Si no se pueden juntar, se
+    // cambian apenas pasa la mitad, como en un navegador. Despues del cambio el centro queda
+    // sobre el lugar de la que se arrastra, asi que no se vuelven a cambiar solas.
+    const joinable = canGroup(app.terms[from], app.terms[to]);
+    const edge = joinable ? 0.22 : 0.5;
+    if (joinable && f > edge && f < 1 - edge) joinKey = overKey;
+    if ((from < to && f < 1 - edge) || (from > to && f > edge)) return;
     const [t] = app.terms.splice(from, 1);
     app.terms.splice(to, 0, t);
     // Cambio su lugar en la fila: recalcular el corrimiento para que no salte. Al moverla en
@@ -241,11 +261,14 @@
     drop.ghost = null;
     const hint = drop.hint;
     drop.hint = null;
+    const join = joinKey;
+    joinKey = null;
     dbg("pestaña: soltar", { key: d?.key, started: d?.started, out: d?.out, hint, orig: d?.orig, view: app.view, active: app.activeTerm }, true);
     if (!d?.started) return;
     suppressClick = true;
     setTimeout(() => (suppressClick = false), 0);
     if (hint) return mergeInto(d.key, hint.tab, hint.leaf, hint.side);
+    if (join != null && !d.out) return joinTabs(d.key, join);
     if (!d.out) {
       // No se sumo a ninguna: vuelve lo que se veia al empezar.
       if (app.terms.some((t) => t.key === d.orig.active)) app.activeTerm = d.orig.active;
@@ -261,7 +284,9 @@
 
   // ---- clic derecho en una pestaña
 
-  let menu = $state<{ x: number; key: number; wins: { label: string; name: string }[] } | null>(null);
+  /** `member`: el menu es de una terminal de la lista de un grupo (clic derecho ahi, ver
+   *  WorkspacePane), no de la pestaña entera. Entonces va donde se hizo el clic (`y`). */
+  let menu = $state<{ x: number; y?: number; key: number; member?: number; wins: { label: string; name: string }[] } | null>(null);
   /** Dentro del menu: la lista de colores o de iconos del host. */
   let sub = $state<null | "colors" | "icon">(null);
   async function tabMenu(e: MouseEvent, key: number) {
@@ -270,10 +295,31 @@
     sub = null;
     menu = { x: Math.min(e.clientX, innerWidth - 300), key, wins };
   }
+  onMount(() => {
+    const onMember = async (e: Event) => {
+      const d = (e as CustomEvent<{ tab: number; member: number; x: number; y: number }>).detail;
+      const wins = await otherWindows();
+      sub = null;
+      menu = { x: Math.min(d.x, innerWidth - 300), y: Math.min(d.y, innerHeight - 200), key: d.tab, member: d.member, wins };
+    };
+    window.addEventListener("ethereon:member-menu", onMember);
+    return () => window.removeEventListener("ethereon:member-menu", onMember);
+  });
+  /** La terminal del grupo de la que es el menu, si es de una. */
+  const menuMember = $derived(menu?.member != null ? app.terms.find((t) => t.key === menu!.key)?.members?.find((m) => m.key === menu!.member) : undefined);
+  /** Mueve la terminal del grupo a su propia pestaña y la manda a otra ventana. */
+  async function memberTo(target: "new" | string) {
+    const t = menuTab;
+    const m = menuMember;
+    menu = null;
+    if (!t || !m) return;
+    const k = await popMember(t, m.key);
+    if (k != null) await moveTab(k, target);
+  }
 
   // ---- personalizar el host de la pestaña (colores, icono) sin abrir el formulario
   const menuHost = $derived.by((): Host | undefined => {
-    const t = menu ? app.terms.find((x) => x.key === menu!.key) : undefined;
+    const t = menuMember ?? (menu ? app.terms.find((x) => x.key === menu!.key) : undefined);
     if (!t || t.local || t.layout || t.members || t.approvals) return undefined;
     return app.snap?.hosts.find((h) => h.name === t.host);
   });
@@ -301,6 +347,10 @@
     if (key != null) f(key);
   }
   const menuTab = $derived(menu ? app.terms.find((t) => t.key === menu!.key) : undefined);
+  /** De que terminal es el resaltado del menu: la del grupo o la pestaña. */
+  const hlTab = $derived(menuMember ?? menuTab);
+  /** El menu es de una pestaña de grupo entera (no de una de sus terminales). */
+  const menuGroup = $derived(!menuMember && menuTab?.members && !menuTab.layout ? menuTab : undefined);
   function toggle(field: "locked" | "collapsed") {
     const t = menuTab;
     menu = null;
@@ -343,15 +393,18 @@
           in:pop={{ start: 0.85 }}
           animate:flip={{ duration: dragKey === t.key ? 0 : flipMs() }}
           class="tab"
-          style:transform={dragKey === t.key && dx ? `translateX(${dx}px)` : undefined}
+          style:transform={dragKey === t.key && (dx || joinKey != null) ? `translateX(${dx}px)${joinKey != null ? " scale(0.82)" : ""}` : undefined}
           class:on={onTerm && app.activeTerm === t.key}
           class:dragging={dragKey === t.key}
           class:away={dragKey === t.key && away}
           class:out={dragKey === t.key && dragOut}
+          class:joining={dragKey === t.key && joinKey != null}
           class:collapsed={t.collapsed}
           class:slim={!t.collapsed && crowd === "slim"}
           class:tiny={!t.collapsed && crowd === "tiny"}
           class:dropover={drop.tabOver === t.key}
+          class:joinover={joinKey === t.key}
+          class:merged={merged === t.key}
           data-key={t.key}
           role="button"
           tabindex="0"
@@ -370,6 +423,7 @@
             <span class="label ellipsis"><Scramble text={t.title} /></span>
             {#if t.members}<span class="n">· {t.members.length}</span>{:else if t.approvals && app.approvals.length}<span class="n">· {app.approvals.length}</span>{/if}
           {/if}
+          {#if joinKey === t.key}<span class="join-badge" aria-hidden="true"><Plus size={10} strokeWidth={3} /></span>{/if}
           {#if t.locked}
             <span class="lock" title="Locked"><Lock size={t.collapsed ? 10 : 11} /></span>
           {:else if !t.collapsed}
@@ -387,6 +441,8 @@
     </div>
     {#if dragKey && drop.hint}
       <span class="out-hint">Release to put it {drop.hint.side === "left" || drop.hint.side === "right" ? `to the ${drop.hint.side}` : drop.hint.side === "top" ? "above" : "below"}</span>
+    {:else if dragKey && joinTab}
+      <span class="out-hint">{joinTab.layout ? `Release to add it to ${joinTab.title}` : joinTab.members ? `Release to add it to the group ${joinTab.title}` : `Release to group it with ${joinTab.title}`}</span>
     {:else if dragOut}
       <span class="out-hint">{dropOn ? `Release to move it to ${dropOn.name}` : "Release to open it in a new window"}</span>
     {/if}
@@ -399,28 +455,85 @@
   {/if}
 
   {#if menu}
-    <div class="tabmenu card" style="left: {menu.x}px" role="menu">
-      <button role="menuitem" onclick={() => act((k) => moveTab(k, "new"))}>Move to new window</button>
-      {#each menu.wins as w (w.label)}
-        <button role="menuitem" onclick={() => act((k) => moveTab(k, w.label))}>Move to {w.name}</button>
-      {/each}
-      <hr />
-      <button role="menuitem" onclick={() => toggle("locked")}>{menuTab?.locked ? "Unlock tab" : "Lock tab (can't be closed)"}</button>
-      <button role="menuitem" onclick={() => toggle("collapsed")}>{menuTab?.collapsed ? "Expand tab" : "Collapse to icon"}</button>
-      {#if menuTab && !menuTab.sftp && !menuTab.approvals && !menuTab.layout && !menuTab.members}
-        {@const hlOn = menuTab.highlight ?? prefs.term.syntax}
+    <div class="tabmenu card" style="left: {menu.x}px{menu.y != null ? `; top: ${menu.y}px` : ''}" role="menu">
+      {#if menuMember}
+        {@const solo = (menuTab?.members?.length ?? 0) < 2}
+        <button role="menuitem" disabled={solo} onclick={() => {
+          const t = menuTab;
+          const k = menuMember?.key;
+          menu = null;
+          if (t && k != null) popMember(t, k);
+        }}>Open in its own tab</button>
+        <button role="menuitem" disabled={solo} onclick={() => memberTo("new")}>Move to new window</button>
+        {#each menu.wins as w (w.label)}
+          <button role="menuitem" disabled={solo} onclick={() => memberTo(w.label)}>Move to {w.name}</button>
+        {/each}
+      {:else}
+        <button role="menuitem" onclick={() => act((k) => moveTab(k, "new"))}>Move to new window</button>
+        {#each menu.wins as w (w.label)}
+          <button role="menuitem" onclick={() => act((k) => moveTab(k, w.label))}>Move to {w.name}</button>
+        {/each}
+        <hr />
+        <button role="menuitem" onclick={() => toggle("locked")}>{menuTab?.locked ? "Unlock tab" : "Lock tab (can't be closed)"}</button>
+        <button role="menuitem" onclick={() => toggle("collapsed")}>{menuTab?.collapsed ? "Expand tab" : "Collapse to icon"}</button>
+      {/if}
+      {#if hlTab && !hlTab.sftp && !hlTab.approvals && !hlTab.layout && !hlTab.members}
+        {@const hlOn = highlightOf(hlTab)}
+        {#if menuMember}<hr />{/if}
         <button
           role="menuitem"
           onclick={() => {
-            const t = menuTab;
+            const t = hlTab;
             menu = null;
-            if (t) t.highlight = !(t.highlight ?? prefs.term.syntax);
+            if (t) t.highlight = !highlightOf(t);
           }}>{hlOn ? "Turn off syntax highlighting" : "Turn on syntax highlighting"}</button
         >
       {/if}
+      {#if menuGroup}
+        <!-- Para todas las terminales de este grupo, sin tocar sus hosts: afuera del grupo
+             cada una vuelve a lo suyo. -->
+        {@const hlOn = menuGroup.highlight ?? prefs.term.syntax}
+        <hr />
+        <div class="mlabel">Customize group {menuGroup.title}</div>
+        <button
+          role="menuitem"
+          onclick={() => {
+            const g = menuGroup;
+            menu = null;
+            if (!g) return;
+            g.highlight = !(g.highlight ?? prefs.term.syntax);
+            // Lo que se cambio en cada terminal deja de valer: manda el grupo.
+            for (const m of g.members ?? []) m.highlight = undefined;
+          }}>{hlOn ? "Turn off syntax highlighting" : "Turn on syntax highlighting"}</button
+        >
+        <button role="menuitem" class="sub" class:open={sub === "colors"} onclick={() => (sub = sub === "colors" ? null : "colors")}>
+          <span class="swatch" class:general={!menuGroup.scheme} style={swatch(menuGroup.scheme)}><i class="f"></i><span><i class="a"></i><i class="b"></i></span></span>
+          Terminal colors
+          <span class="hint">{menuGroup.scheme === undefined ? "Each host's" : (SCHEMES.find((s) => s.id === menuGroup?.scheme)?.name ?? "Settings")}</span>
+        </button>
+        {#if sub === "colors"}
+          <div class="pick colors" transition:pop>
+            <button class:on={menuGroup.scheme === undefined} onclick={() => menuGroup && (menuGroup.scheme = undefined)}>
+              <span class="swatch general"><i class="f"></i><span><i class="a"></i><i class="b"></i></span></span>Each host's own
+            </button>
+            <button class:on={menuGroup.scheme === null} onclick={() => menuGroup && (menuGroup.scheme = null)}>
+              <span class="swatch general"><i class="f"></i><span><i class="a"></i><i class="b"></i></span></span>Same as Settings
+            </button>
+            {#each SCHEMES as s (s.id)}
+              <button class:on={menuGroup.scheme === s.id} onclick={() => menuGroup && (menuGroup.scheme = s.id)}>
+                <span class="swatch" style={swatch(s.id)}><i class="f"></i><span><i class="a"></i><i class="b"></i></span></span>{s.name}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      {/if}
       {#if menuHost?.transport === "serial"}
         <hr />
-        <button role="menuitem" class="sub" onclick={() => act((k) => window.dispatchEvent(new CustomEvent("ethereon:break", { detail: k })))}>
+        <button role="menuitem" class="sub" onclick={() => {
+          const k = menuMember?.key ?? menu?.key;
+          menu = null;
+          if (k != null) window.dispatchEvent(new CustomEvent("ethereon:break", { detail: k }));
+        }}>
           Send Break <span class="hint">{pretty(prefs.binds.termBreak)}</span>
         </button>
       {/if}
@@ -462,7 +575,16 @@
         <button role="menuitem" onclick={editHost}>Edit host…</button>
       {/if}
       <hr />
-      <button role="menuitem" disabled={menuTab?.locked} onclick={() => act(closeTab)}>Close tab</button>
+      {#if menuMember}
+        <button role="menuitem" onclick={() => {
+          const t = menuTab;
+          const k = menuMember?.key;
+          menu = null;
+          if (t && k != null) closeMember(t, k);
+        }}>Close terminal</button>
+      {:else}
+        <button role="menuitem" disabled={menuTab?.locked} onclick={() => act(closeTab)}>Close tab</button>
+      {/if}
     </div>
   {/if}
 
@@ -556,10 +678,14 @@
       transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   /* La que se arrastra va levantada, sobre las otras, y pegada al mouse (sin transicion). */
+  /* Con la ventana translucida --panel-2 deja ver lo de atras: encima de otra pestaña se
+     mezclaban los textos. Se pinta sobre --float (casi opaco, el de los menus). */
   .tab.dragging {
     z-index: 3;
     cursor: grabbing;
-    background: var(--panel-2);
+    background:
+      linear-gradient(var(--panel-2), var(--panel-2)),
+      var(--float, var(--panel));
     color: var(--text);
     border-color: var(--line-strong);
     box-shadow: var(--pop-shadow);
@@ -612,6 +738,88 @@
   .tab.dropover {
     border-color: var(--accent);
     color: var(--text);
+  }
+  /* Juntar en un grupo: la que se arrastra se achica y se apaga (sin texto, para no pisar
+     el de la otra), como si entrara; la de abajo se enciende y muestra una tarjeta detras,
+     como una pila, y un "+". */
+  .tab.dragging.joining {
+    opacity: 0.4;
+    box-shadow: none;
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+    transition:
+      opacity 0.15s,
+      background 0.15s;
+  }
+  .tab.joining > * {
+    visibility: hidden;
+  }
+  .tab.joinover {
+    position: relative;
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+    color: var(--text);
+    transform: translateY(2px);
+  }
+  .tab.joinover::before {
+    content: "";
+    position: absolute;
+    inset: calc(-1 * var(--border));
+    z-index: -1;
+    border-radius: inherit;
+    border: var(--border) solid color-mix(in srgb, var(--accent) 70%, transparent);
+    background:
+      linear-gradient(var(--panel-2), var(--panel-2)),
+      var(--float, var(--panel));
+    transform: translate(4px, -5px);
+    animation: stack-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @keyframes stack-in {
+    from {
+      transform: none;
+      opacity: 0;
+    }
+  }
+  .join-badge {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-ink);
+    box-shadow: 0 0 0 2px var(--bg);
+    animation: badge-in 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  @keyframes badge-in {
+    from {
+      transform: scale(0);
+    }
+  }
+  /* Al soltar: la que recibio a la otra hace un pulso. */
+  .tab.merged {
+    animation: merge-pop 0.6s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @keyframes merge-pop {
+    0% {
+      transform: scale(1.08);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 55%, transparent);
+      border-color: var(--accent);
+    }
+    100% {
+      transform: none;
+      box-shadow: 0 0 0 10px transparent;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tab.joinover::before,
+    .join-badge,
+    .tab.merged {
+      animation: none;
+    }
   }
   /* El contador va aparte del título para que los "…" no se lo coman. */
   .tab .n {

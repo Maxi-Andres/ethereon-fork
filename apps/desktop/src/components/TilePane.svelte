@@ -215,7 +215,11 @@
     padding: 0 10px 0 8px;
     border: 1px solid var(--line-strong);
     border-radius: 999px;
-    background: var(--term-bg);
+    /* Va sobre el borde del panel: con la ventana translucida --term-bg dejaba ver la linea
+       atras del nombre. Se pinta sobre --float (casi opaco, el de los menus). */
+    background:
+      linear-gradient(var(--term-bg), var(--term-bg)),
+      var(--float, var(--panel));
     color: var(--text-2);
     font: 600 11.5px var(--mono);
     cursor: grab;

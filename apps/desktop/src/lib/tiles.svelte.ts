@@ -7,7 +7,7 @@
 // que ya estaba en la pestaña conserva su clave, asi no se vuelve a montar.
 import { api } from "./api";
 import { park } from "./live";
-import { app, closeTerminal, leaving, lockedWarn, newKey, openApprovals, toast, type TermTab } from "./state.svelte";
+import { app, closeTerminal, dissolveGroup, freeTitle, leaving, lockedWarn, newKey, openApprovals, toast, type TermTab } from "./state.svelte";
 
 export type Side = "left" | "right" | "top" | "bottom";
 export type Split = { dir: "row" | "col"; ratio: number; a: Tile; b: Tile };
@@ -314,6 +314,67 @@ export function barTabAt(x: number): number | null {
   const cx = x - row.getBoundingClientRect().left + row.scrollLeft;
   const el = [...row.querySelectorAll<HTMLElement>(".tab[data-key]")].find((e) => cx >= e.offsetLeft && cx < e.offsetLeft + e.offsetWidth);
   return el ? Number(el.dataset.key) : null;
+}
+
+// ---- grupos (la lista a la izquierda, como "Open all"): soltar una pestaña en el medio de
+// otra de la barra las junta. Sin cortar ninguna sesion, igual que el mosaico.
+
+const isGroup = (t: TermTab) => !!t.members && !t.layout;
+
+/** Soltar la pestaña `src` sobre `dst` en la barra hace algo: las junta en un grupo, la suma
+ *  al grupo que ya es `dst`, o si `dst` es un mosaico, la suma como panel. */
+export function canGroup(src: TermTab, dst: TermTab) {
+  if (src === dst || src.sftp || dst.sftp) return false;
+  if (dst.layout) return splittable(src);
+  if (dst.approvals || (src.approvals && !src.layout)) return false;
+  return true;
+}
+
+/** Junta la pestaña `from` con la `to`: si `to` es una terminal sola, pasa a ser un grupo con
+ *  las dos; si ya es un grupo, se suma. `from` puede traer varias (un grupo o un mosaico:
+ *  entran todas sus terminales; las aprobaciones de un mosaico no, no son una terminal). */
+export async function groupInto(from: number, to: number) {
+  const src = app.terms.find((t) => t.key === from);
+  const dst = app.terms.find((t) => t.key === to);
+  if (!src || !dst || !canGroup(src, dst)) return;
+  if (dst.layout) return mergeInto(from, to, undefined, "right");
+  const list = src.members ?? [src];
+  const got: TermTab[] = [];
+  for (const m of list) if (!m.approvals) got.push(await successor(m));
+  if (!got.length) return;
+  src.moving = true;
+  if (!isGroup(dst)) {
+    // La terminal de `dst` pasa a ser la primera de la lista. La pestaña se dibuja con otro
+    // componente (WorkspacePane): la terminal se estaciona y la toma su lugar en la lista.
+    const first = await successor(dst);
+    dst.moving = false;
+    dst.members = [first];
+    dst.title = freeTitle("Group");
+    dst.host = dst.title;
+    for (const k of ["local", "cwd", "sid", "error", "failedAt", "connecting", "adopt", "attach", "size", "highlight"] as const) dst[k] = undefined;
+    dst.alive = true;
+  }
+  dst.members!.push(...got);
+  dst.activeMember = got[0].key;
+  closeTerminal(from);
+  app.activeTerm = dst.key;
+  app.view = "terminal";
+}
+
+/** Saca una terminal de un grupo a una pestaña propia, sin cortar la sesion. Devuelve la
+ *  clave de la pestaña nueva. */
+export async function popMember(ws: TermTab, key: number): Promise<number | undefined> {
+  const list = ws.members ?? [];
+  const i = list.findIndex((m) => m.key === key);
+  if (i < 0 || list.length < 2) return undefined;
+  const nt = await successor(list[i]);
+  list.splice(i, 1);
+  if (ws.activeMember === key) ws.activeMember = list[Math.max(0, i - 1)].key;
+  dissolveGroup(ws);
+  app.terms.splice(app.terms.indexOf(ws) + 1, 0, nt);
+  app.activeTerm = nt.key;
+  app.view = "terminal";
+  return nt.key;
 }
 
 /** Saca un panel a una pestaña propia, sin cortar la sesion. */

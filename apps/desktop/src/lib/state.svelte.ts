@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import { api, errText, fileProtoOf, type Alert, type Approval, type Snapshot, type Status, type UpdateInfo } from "./api";
+import { park } from "./live";
 
 export type View = "hosts" | "keychain" | "network" | "rules" | "approvals" | "agents" | "audit" | "settings" | "terminal";
 
@@ -22,8 +23,13 @@ export interface TermTab {
   locked?: boolean;
   /** Colapsada: en la barra solo se ve el icono (y el candado si esta bloqueada). */
   collapsed?: boolean;
-  /** Resaltado de sintaxis de esta pestaña; sin definir = el de Settings. */
+  /** Resaltado de sintaxis de esta pestaña; sin definir = el del grupo que la tiene, o el de
+   *  Settings. En una pestaña de grupo vale para todas sus terminales (ver `highlightOf`). */
   highlight?: boolean;
+  /** Solo en una pestaña de grupo: colores para todas sus terminales, por encima de los de
+   *  cada host (id de lib/termschemes.ts; null = los de Settings; sin definir = los de cada
+   *  host). Una terminal que sale del grupo vuelve a los suyos. Ver `tabScheme`. */
+  scheme?: string | null;
   /** Lo que mostraba antes de actualizar: se escribe apagado antes de volver a conectar. */
   replay?: string;
   title: string;
@@ -254,7 +260,7 @@ function approvalsShown() {
 /** `base`, o si ya hay una pestaña (o un panel de mosaico) que se llama asi, "base (2)",
  *  "base (3)"... Mira los nombres que se ven ahora, no de donde se abrio cada una: una shell
  *  local cambia el suyo al moverse de carpeta. */
-function freeTitle(base: string) {
+export function freeTitle(base: string) {
   const taken = new Set(app.terms.flatMap((t) => [t.title, ...(t.members ?? []).map((m) => m.title)]));
   if (!taken.has(base)) return base;
   let n = 2;
@@ -317,6 +323,31 @@ export function closeMember(ws: TermTab, key: number) {
   list.splice(i, 1);
   if (!list.length) return closeTerminal(ws.key);
   if (ws.activeMember === key) ws.activeMember = list[Math.max(0, i - 1)].key;
+  dissolveGroup(ws);
+}
+
+/** A un grupo le queda una sola terminal: deja de ser grupo y vuelve a ser una pestaña comun
+ *  con esa terminal, viva (se estaciona y la toma la pestaña, como `untile`). Lo que el grupo
+ *  tenia para sus terminales (colores, resaltado) no sigue: queda lo de la terminal. */
+export function dissolveGroup(ws: TermTab) {
+  const m = ws.members?.[0];
+  if (!m || ws.members!.length !== 1 || ws.layout) return;
+  if (park(m.key)) ws.adopt = m.key;
+  else [ws.adopt, ws.attach, ws.size] = [m.adopt, m.attach, m.size];
+  ws.slot = newKey();
+  ws.host = m.host;
+  ws.local = m.local;
+  ws.cwd = m.cwd;
+  ws.title = m.title;
+  ws.alive = m.alive;
+  ws.sid = m.sid;
+  ws.connecting = m.connecting;
+  ws.error = m.error;
+  ws.failedAt = m.failedAt;
+  ws.highlight = m.highlight;
+  ws.scheme = undefined;
+  ws.members = undefined;
+  ws.activeMember = undefined;
 }
 
 /** Avisa (y devuelve true) si la pestaña esta bloqueada y no se puede cerrar. */

@@ -22,6 +22,9 @@ interface Moved {
   approvals?: boolean;
   locked?: boolean;
   collapsed?: boolean;
+  /** Resaltado propio, y en un grupo los colores para sus terminales (ver TermTab). */
+  highlight?: boolean;
+  scheme?: string | null;
   /** Al volver de una actualizacion: lo que mostraba la terminal, y si era la pestaña activa. */
   replay?: string;
   current?: boolean;
@@ -43,6 +46,8 @@ const pack = (t: TermTab): Moved => ({
   approvals: t.approvals,
   locked: t.locked,
   collapsed: t.collapsed,
+  highlight: t.highlight,
+  scheme: t.scheme,
   attach: t.sftp || t.approvals ? undefined : t.sid,
   size: t.sftp || t.approvals || t.members ? undefined : sizeOf(t.key),
   members: t.members?.map(pack),
@@ -62,6 +67,8 @@ function unpack(m: Moved): TermTab {
     approvals: m.approvals,
     locked: m.locked,
     collapsed: m.collapsed,
+    highlight: m.highlight,
+    scheme: m.scheme,
     replay: m.replay,
     title: m.title,
     alive: true,

@@ -13,7 +13,7 @@
   import { comboOf, matches, prefs, pretty } from "../lib/prefs.svelte";
   import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
   import { cssVar } from "../lib/themes";
-  import { tabStyle } from "../lib/hostcolors.svelte";
+  import { highlightOf, tabStyle } from "../lib/hostcolors.svelte";
   import { boldWeight, termFont } from "../lib/termfonts";
   import "../lib/sixel";
   import { adopt, drop, own, type Live } from "../lib/live";
@@ -91,7 +91,7 @@
   // Resaltado de sintaxis: el general (Settings) o el de esta pestaña (clic derecho), con el
   // perfil que le toca segun el host (red, Linux, Windows).
   const hlHost = $derived(app.snap?.hosts.find((h) => h.name === me().host));
-  const hlProfiles = $derived((me().highlight ?? prefs.term.syntax) ? profileFor(me(), hlHost) : null);
+  const hlProfiles = $derived(highlightOf(me()) ? profileFor(me(), hlHost) : null);
   $effect(() => {
     const p = hlProfiles;
     if (term && L?.hl) untrack(() => L.hl!.set(p));
